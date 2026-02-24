@@ -104,7 +104,6 @@ fun Home(
 
     Scaffold(
         topBar = {
-            // Replaced AnimatedContent with Crossfade (100% stable)
             Crossfade(targetState = isSelectionMode, label = "TopBarAnimation") { selectionActive ->
                 if (selectionActive) {
                     TopAppBar(
@@ -120,7 +119,8 @@ fun Home(
                 } else {
                     Surface(shadowElevation = 2.dp, color = MaterialTheme.colorScheme.surface) {
                         Column {
-                            Row(modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 4.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            // PHASE 1: Replaced statusBarsPadding with safeDrawingPadding to completely avoid notches
+                            Row(modifier = Modifier.fillMaxWidth().safeDrawingPadding().padding(horizontal = 4.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 if (currentPath.isNotEmpty()) IconButton(onClick = { viewModel.navigateUp() }) { Icon(Icons.Filled.ArrowBack, "Back") }
                                 else IconButton(onClick = { scope.launch { drawerState.open() } }) { Icon(Icons.Filled.Menu, "Menu") }
 
@@ -139,7 +139,6 @@ fun Home(
             }
         },
         floatingActionButton = {
-            // Replaced AnimatedVisibility with stable scale animation
             val fabScale by animateFloatAsState(targetValue = if (isSelectionMode) 0f else 1f, label = "fabScale")
             if (fabScale > 0f) {
                 Box(modifier = Modifier.scale(fabScale)) {
@@ -155,7 +154,6 @@ fun Home(
         Box(modifier = Modifier.fillMaxSize().padding(innerPadding).nestedScroll(pullRefreshState.nestedScrollConnection)) {
             Column(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp)) {
 
-                // Safely animating the progress bar visibility
                 Column(modifier = Modifier.fillMaxWidth().animateContentSize()) {
                     if (transferState != "Idle") {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
@@ -212,7 +210,18 @@ fun MediaViewerDialog(file: CloudFile, onClose: () -> Unit) {
                     Text(file.name, color = Color.Gray)
                 }
             }
-            IconButton(onClick = onClose, modifier = Modifier.align(Alignment.TopStart).padding(16.dp).background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(50))) { Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White) }
+
+            // PHASE 1: Added safeDrawingPadding to ensure the close button isn't hidden under the notch
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .safeDrawingPadding()
+                    .padding(16.dp)
+                    .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(50))
+            ) {
+                Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White)
+            }
         }
     }
 }
@@ -237,7 +246,6 @@ fun FileCard(file: CloudFile, columns: Int, isSelected: Boolean, isSelectionMode
                         Text(file.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(if (file.isFolder) "Folder" else formatSize(file.size), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    // Replaced AnimatedVisibility with animateContentSize wrapper
                     Box(modifier = Modifier.animateContentSize()) {
                         if (isSelectionMode) {
                             RadioButton(selected = isSelected, onClick = null, modifier = Modifier.padding(start = 8.dp))
@@ -255,7 +263,6 @@ fun FileCard(file: CloudFile, columns: Int, isSelected: Boolean, isSelectionMode
                     Text(file.name, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurface)
                 }
 
-                // Replaced AnimatedVisibility with animateContentSize wrapper
                 Box(modifier = Modifier.align(Alignment.TopEnd).padding(4.dp).animateContentSize()) {
                     if (isSelectionMode) {
                         Icon(imageVector = if (isSelected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked, contentDescription = "Select", tint = if (isSelected) MaterialTheme.colorScheme.primary else Color.LightGray, modifier = Modifier.size(20.dp).background(Color.White.copy(alpha = 0.6f), RoundedCornerShape(50)))

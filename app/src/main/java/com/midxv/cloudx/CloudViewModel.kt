@@ -32,9 +32,15 @@ class CloudViewModel : ViewModel() {
     private var s3Client: S3Client? = null
     private var activeBucketName: String = ""
 
-    // Independent scope so uploads survive even if ViewModel is cleared (app sent to background)
     private val uploadScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var cacheCleanupJob: Job? = null
+
+    // PHASE 2: Bucket Stats State
+    private val _bucketName = MutableStateFlow("")
+    val bucketName: StateFlow<String> = _bucketName.asStateFlow()
+
+    private val _totalStorageUsed = MutableStateFlow(0L)
+    val totalStorageUsed: StateFlow<Long> = _totalStorageUsed.asStateFlow()
 
     private val _files = MutableStateFlow<List<CloudFile>>(emptyList())
     val files: StateFlow<List<CloudFile>> = _files.asStateFlow()
@@ -86,12 +92,41 @@ class CloudViewModel : ViewModel() {
 
     fun initializeAndFetch(bucketName: String, region: String, keyId: String, appKey: String) {
         activeBucketName = bucketName
+        _bucketName.value = bucketName // PHASE 2
+
         s3Client = S3Client {
             this.region = region
             this.endpointUrl = Url.parse("https://s3.$region.backblazeb2.com")
             this.credentialsProvider = StaticCredentialsProvider(Credentials(keyId, appKey))
         }
         fetchFiles()
+        fetchBucketUsage() // PHASE 2
+    }
+
+    // PHASE 2: Securely calculate total bucket size
+    private fun fetchBucketUsage() {
+        val client = s3Client ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                var totalSize = 0L
+                var token: String? = null
+                do {
+                    val request = ListObjectsV2Request {
+                        bucket = activeBucketName
+                        continuationToken = token
+                    }
+                    val response = client.listObjectsV2(request)
+                    response.contents?.forEach { obj ->
+                        totalSize += obj.size ?: 0L
+                    }
+                    token = response.nextContinuationToken
+                } while (token != null)
+
+                _totalStorageUsed.value = totalSize
+            } catch (e: Exception) {
+                Log.e("CloudViewModel", "Failed to fetch bucket usage", e)
+            }
+        }
     }
 
     fun fetchFiles() {
@@ -145,13 +180,13 @@ class CloudViewModel : ViewModel() {
     }
 
     fun openFile(file: CloudFile) {
-        cacheCleanupJob?.cancel() // Cancel cleanup while user is actively viewing
+        cacheCleanupJob?.cancel()
         _viewingFile.value = file
     }
 
     fun closeFile(context: Context) {
         _viewingFile.value = null
-        scheduleSmartCacheCleanup(context) // Triggers 5-minute smart cleanup
+        scheduleSmartCacheCleanup(context)
     }
 
     fun formatSize(size: Long): String {
@@ -186,7 +221,6 @@ class CloudViewModel : ViewModel() {
             context.startService(serviceIntent)
         }
 
-        // Run in uploadScope to survive backgrounding
         uploadScope.launch {
             _isLoading.value = true
             _transferState.value = "Uploading ${uris.size} file(s)..."
@@ -216,7 +250,6 @@ class CloudViewModel : ViewModel() {
 
                             client.putObject(PutObjectRequest { bucket = activeBucketName; key = fullKey; body = ByteStream.fromFile(tempFile) })
 
-                            // Smart Cache: Delete temp files instantly after successful upload
                             tempFile.delete()
                         } catch (e: Exception) {
                             Log.e("CloudViewModel", "Failed to upload file", e)
@@ -227,6 +260,7 @@ class CloudViewModel : ViewModel() {
                 context.stopService(serviceIntent)
                 _transferState.value = "Idle"
                 fetchFiles()
+                fetchBucketUsage() // PHASE 2: Update usage after upload
             }
         }
     }
@@ -244,6 +278,7 @@ class CloudViewModel : ViewModel() {
                     client.deleteObjects(DeleteObjectsRequest { bucket = activeBucketName; delete = Delete { objects = objectsToDelete } })
                 }
                 fetchFiles()
+                fetchBucketUsage() // PHASE 2: Update usage after delete
             } catch (e: Exception) { } finally { _transferState.value = "Idle" }
         }
     }
@@ -262,22 +297,18 @@ class CloudViewModel : ViewModel() {
         }
     }
 
-    // SMART CACHE LOGIC: 5 Minutes Delay then wipe non-secure cache
     private fun scheduleSmartCacheCleanup(context: Context) {
         cacheCleanupJob?.cancel()
         cacheCleanupJob = viewModelScope.launch(Dispatchers.IO) {
-            delay(5 * 60 * 1000) // 5 minutes inactivity
+            delay(5 * 60 * 1000)
             try {
-                // Deletes streaming cache and temp files, but leaves the "secure_thumbs" directory completely safe
                 context.cacheDir.deleteRecursively()
-                Log.d("CloudViewModel", "Smart Cache: Cleaned general cache after 5 mins of inactivity.")
             } catch (e: Exception) { }
         }
     }
 
     fun clearCache(context: Context) { viewModelScope.launch(Dispatchers.IO) { context.cacheDir.deleteRecursively() } }
 
-    // SECURE THUMBNAILS: Stored in app data, inaccessible to users/other apps
     private suspend fun generateSecureThumbnail(context: Context, sourceFile: File, isVideo: Boolean): File? = withContext(Dispatchers.IO) {
         try {
             val bitmap: Bitmap? = if (isVideo) {
@@ -298,7 +329,6 @@ class CloudViewModel : ViewModel() {
             val scaledHeight = Math.max(1, Math.round(ratio * bitmap.height))
             val scaledBitmap = Bitmap.createScaledBitmap(bitmap, scaledWidth, scaledHeight, true)
 
-            // Store strictly inside the app's internal, hidden data folder
             val secureDir = context.getDir("secure_thumbs", Context.MODE_PRIVATE)
             val thumbFile = File(secureDir, "temp_thumb_${System.currentTimeMillis()}.jpg")
             thumbFile.outputStream().use { scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 70, it) }
