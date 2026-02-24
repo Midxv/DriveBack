@@ -1,13 +1,20 @@
 package com.midxv.cloudx
 
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -19,6 +26,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
@@ -34,7 +42,7 @@ import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun Home(
     viewModel: CloudViewModel,
@@ -55,25 +63,34 @@ fun Home(
     var showFabMenu by remember { mutableStateOf(false) }
     var showFolderDialog by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
+    var selectedKeys by remember { mutableStateOf(setOf<String>()) }
 
+    val isSelectionMode = selectedKeys.isNotEmpty()
     val scope = rememberCoroutineScope()
     val pullRefreshState = rememberPullToRefreshState()
 
-    val filePickerLauncher = rememberLauncherForActivityResult(contract = ActivityResultContracts.GetMultipleContents()) { uris ->
-        if (uris.isNotEmpty()) {
-            viewModel.uploadFiles(context, uris)
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
-    BackHandler(enabled = currentPath.isNotEmpty() || viewingFile != null) {
-        if (viewingFile != null) viewModel.closeFile() else if (currentPath.isNotEmpty()) viewModel.navigateUp()
+    val filePickerLauncher = rememberLauncherForActivityResult(contract = ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isNotEmpty()) viewModel.uploadFiles(context, uris)
+    }
+
+    BackHandler(enabled = isSelectionMode || currentPath.isNotEmpty() || viewingFile != null) {
+        if (isSelectionMode) selectedKeys = emptySet()
+        else if (viewingFile != null) viewModel.closeFile(context)
+        else if (currentPath.isNotEmpty()) viewModel.navigateUp()
     }
 
     if (pullRefreshState.isRefreshing) {
         LaunchedEffect(true) { viewModel.fetchFiles(); pullRefreshState.endRefresh() }
     }
 
-    viewingFile?.let { file -> MediaViewerDialog(file = file, onClose = { viewModel.closeFile() }) }
+    viewingFile?.let { file -> MediaViewerDialog(file = file, onClose = { viewModel.closeFile(context) }) }
 
     if (showFolderDialog) {
         AlertDialog(
@@ -87,43 +104,50 @@ fun Home(
 
     Scaffold(
         topBar = {
-            Surface(shadowElevation = 2.dp, color = MaterialTheme.colorScheme.surface) {
-                Column {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 4.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (currentPath.isNotEmpty()) {
-                            IconButton(onClick = { viewModel.navigateUp() }) { Icon(Icons.Filled.ArrowBack, "Back") }
-                        } else {
-                            IconButton(onClick = { scope.launch { drawerState.open() } }) { Icon(Icons.Filled.Menu, "Menu") }
-                        }
+            // Replaced AnimatedContent with Crossfade (100% stable)
+            Crossfade(targetState = isSelectionMode, label = "TopBarAnimation") { selectionActive ->
+                if (selectionActive) {
+                    TopAppBar(
+                        title = { Text("${selectedKeys.size} Selected") },
+                        navigationIcon = { IconButton(onClick = { selectedKeys = emptySet() }) { Icon(Icons.Filled.Close, "Cancel") } },
+                        actions = {
+                            IconButton(onClick = { selectedKeys = if (selectedKeys.size == displayedFiles.size) emptySet() else displayedFiles.map { it.key }.toSet() }) { Icon(Icons.Filled.SelectAll, "All") }
+                            IconButton(onClick = { viewModel.downloadSelectedFiles(context, displayedFiles.filter { it.key in selectedKeys }); selectedKeys = emptySet() }) { Icon(Icons.Filled.Download, "Download") }
+                            IconButton(onClick = { viewModel.deleteFiles(selectedKeys.toList()); selectedKeys = emptySet() }) { Icon(Icons.Filled.Delete, "Delete") }
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.primaryContainer, titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer, actionIconContentColor = MaterialTheme.colorScheme.onPrimaryContainer)
+                    )
+                } else {
+                    Surface(shadowElevation = 2.dp, color = MaterialTheme.colorScheme.surface) {
+                        Column {
+                            Row(modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 4.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (currentPath.isNotEmpty()) IconButton(onClick = { viewModel.navigateUp() }) { Icon(Icons.Filled.ArrowBack, "Back") }
+                                else IconButton(onClick = { scope.launch { drawerState.open() } }) { Icon(Icons.Filled.Menu, "Menu") }
 
-                        OutlinedTextField(
-                            value = searchQuery, onValueChange = { viewModel.updateSearchQuery(it) },
-                            modifier = Modifier.weight(1f).height(48.dp),
-                            placeholder = { Text("Search...", style = MaterialTheme.typography.bodyMedium) },
-                            leadingIcon = { Icon(Icons.Filled.Search, null, modifier = Modifier.size(20.dp)) },
-                            shape = RoundedCornerShape(24.dp), singleLine = true,
-                            colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Color.Transparent, focusedBorderColor = Color.Transparent, unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant, focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant)
-                        )
-                        IconButton(onClick = { viewModel.toggleSortOrder() }) { Icon(Icons.Filled.Sort, "Sort: $sortOrder", tint = MaterialTheme.colorScheme.primary) }
-                        IconButton(onClick = { gridColumns = when(gridColumns) { 1 -> 4; 4 -> 6; else -> 1 }; settingsManager.setGridColumns(gridColumns) }) {
-                            Icon(if (gridColumns == 1) Icons.Filled.GridView else Icons.Filled.ViewList, "View", tint = MaterialTheme.colorScheme.tertiary)
+                                OutlinedTextField(
+                                    value = searchQuery, onValueChange = { viewModel.updateSearchQuery(it) }, modifier = Modifier.weight(1f).height(48.dp),
+                                    placeholder = { Text("Search...", style = MaterialTheme.typography.bodyMedium) }, leadingIcon = { Icon(Icons.Filled.Search, null, modifier = Modifier.size(20.dp)) }, shape = RoundedCornerShape(24.dp), singleLine = true,
+                                    colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Color.Transparent, focusedBorderColor = Color.Transparent, unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant, focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant)
+                                )
+                                IconButton(onClick = { viewModel.toggleSortOrder() }) { Icon(Icons.Filled.Sort, "Sort", tint = MaterialTheme.colorScheme.primary) }
+                                IconButton(onClick = { gridColumns = when(gridColumns) { 1 -> 4; 4 -> 6; else -> 1 }; settingsManager.setGridColumns(gridColumns) }) { Icon(if (gridColumns == 1) Icons.Filled.GridView else Icons.Filled.ViewList, "View", tint = MaterialTheme.colorScheme.tertiary) }
+                            }
+                            if (currentPath.isNotEmpty()) Text(text = "Root / ${currentPath.dropLast(1).replace("/", " / ")}", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.primary)
                         }
-                    }
-                    if (currentPath.isNotEmpty()) {
-                        Text(text = "Root / ${currentPath.dropLast(1).replace("/", " / ")}", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.primary)
                     }
                 }
             }
         },
         floatingActionButton = {
-            Box {
-                ExtendedFloatingActionButton(onClick = { showFabMenu = true }, icon = { Icon(Icons.Filled.Add, "Add") }, text = { Text("New") }, containerColor = MaterialTheme.colorScheme.primaryContainer, contentColor = MaterialTheme.colorScheme.onPrimaryContainer)
-                DropdownMenu(expanded = showFabMenu, onDismissRequest = { showFabMenu = false }) {
-                    DropdownMenuItem(text = { Text("Create Folder") }, leadingIcon = { Icon(Icons.Outlined.CreateNewFolder, null) }, onClick = { showFabMenu = false; showFolderDialog = true })
-                    DropdownMenuItem(text = { Text("Upload Files") }, leadingIcon = { Icon(Icons.Outlined.UploadFile, null) }, onClick = { showFabMenu = false; filePickerLauncher.launch("*/*") })
+            // Replaced AnimatedVisibility with stable scale animation
+            val fabScale by animateFloatAsState(targetValue = if (isSelectionMode) 0f else 1f, label = "fabScale")
+            if (fabScale > 0f) {
+                Box(modifier = Modifier.scale(fabScale)) {
+                    ExtendedFloatingActionButton(onClick = { showFabMenu = true }, icon = { Icon(Icons.Filled.Add, "Add") }, text = { Text("New") }, containerColor = MaterialTheme.colorScheme.primaryContainer)
+                    DropdownMenu(expanded = showFabMenu, onDismissRequest = { showFabMenu = false }) {
+                        DropdownMenuItem(text = { Text("Create Folder") }, leadingIcon = { Icon(Icons.Outlined.CreateNewFolder, null) }, onClick = { showFabMenu = false; showFolderDialog = true })
+                        DropdownMenuItem(text = { Text("Upload Files") }, leadingIcon = { Icon(Icons.Outlined.UploadFile, null) }, onClick = { showFabMenu = false; filePickerLauncher.launch("*/*") })
+                    }
                 }
             }
         }
@@ -131,27 +155,35 @@ fun Home(
         Box(modifier = Modifier.fillMaxSize().padding(innerPadding).nestedScroll(pullRefreshState.nestedScrollConnection)) {
             Column(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp)) {
 
-                if (transferState != "Idle") {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
-                    Text(transferState, style = MaterialTheme.typography.labelSmall, modifier = Modifier.align(Alignment.CenterHorizontally))
+                // Safely animating the progress bar visibility
+                Column(modifier = Modifier.fillMaxWidth().animateContentSize()) {
+                    if (transferState != "Idle") {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
+                        Text(transferState, style = MaterialTheme.typography.labelSmall, modifier = Modifier.align(Alignment.CenterHorizontally))
+                    }
                 }
 
-                if (isLoading && displayedFiles.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-                } else if (displayedFiles.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Empty Folder", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                } else {
-                    LazyVerticalGrid(
-                        columns = GridCells.Fixed(gridColumns),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxSize().padding(top = 8.dp)
-                    ) {
-                        items(displayedFiles.size) { index ->
-                            val file = displayedFiles[index]
-                            FileCard(
-                                file = file, columns = gridColumns, formatSize = { viewModel.formatSize(it) },
-                                onClick = { if (file.isFolder) viewModel.navigateInto(file.key) else viewModel.openFile(file) }
-                            )
+                val contentState = if (isLoading && displayedFiles.isEmpty()) "Loading" else if (displayedFiles.isEmpty()) "Empty" else "List"
+                Crossfade(targetState = contentState, label = "MainContent") { state ->
+                    when (state) {
+                        "Loading" -> Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                        "Empty" -> Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Empty Folder", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                        "List" -> {
+                            LazyVerticalGrid(
+                                columns = GridCells.Fixed(gridColumns),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxSize().padding(top = 8.dp)
+                            ) {
+                                items(items = displayedFiles, key = { it.key }) { file ->
+                                    val isSelected = selectedKeys.contains(file.key)
+                                    FileCard(
+                                        file = file, columns = gridColumns, isSelected = isSelected, isSelectionMode = isSelectionMode,
+                                        formatSize = { viewModel.formatSize(it) },
+                                        onClick = { if (isSelectionMode) { selectedKeys = if (isSelected) selectedKeys - file.key else selectedKeys + file.key } else { if (file.isFolder) viewModel.navigateInto(file.key) else viewModel.openFile(file) } },
+                                        onLongClick = { if (!isSelectionMode) selectedKeys = selectedKeys + file.key }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -167,19 +199,8 @@ fun MediaViewerDialog(file: CloudFile, onClose: () -> Unit) {
         Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
             if (file.isVideo) {
                 val context = LocalContext.current
-                val exoPlayer = remember {
-                    ExoPlayer.Builder(context).build().apply {
-                        setMediaItem(MediaItem.fromUri(file.downloadUrl)) // Safely encoded URL ensures playback
-                        prepare()
-                        playWhenReady = true
-                    }
-                }
-                DisposableEffect(Unit) {
-                    onDispose {
-                        exoPlayer.stop()
-                        exoPlayer.release()
-                    }
-                }
+                val exoPlayer = remember { ExoPlayer.Builder(context).build().apply { setMediaItem(MediaItem.fromUri(file.downloadUrl)); prepare(); playWhenReady = true } }
+                DisposableEffect(Unit) { onDispose { exoPlayer.stop(); exoPlayer.release() } }
                 AndroidView(factory = { ctx -> PlayerView(ctx).apply { player = exoPlayer } }, modifier = Modifier.fillMaxSize())
             } else if (file.isImage) {
                 AsyncImage(model = file.downloadUrl, contentDescription = file.name, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
@@ -196,32 +217,50 @@ fun MediaViewerDialog(file: CloudFile, onClose: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun FileCard(file: CloudFile, columns: Int, formatSize: (Long) -> String, onClick: () -> Unit) {
+fun FileCard(file: CloudFile, columns: Int, isSelected: Boolean, isSelectionMode: Boolean, formatSize: (Long) -> String, onClick: () -> Unit, onLongClick: () -> Unit, modifier: Modifier = Modifier) {
     val cardHeight = when(columns) { 1 -> 64.dp; 4 -> 90.dp; else -> 70.dp }
-    Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant), modifier = Modifier.fillMaxWidth().height(cardHeight).clickable { onClick() }) {
-        if (columns == 1) {
-            Row(modifier = Modifier.fillMaxSize().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(modifier = Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.secondaryContainer), contentAlignment = Alignment.Center) {
-                    if (file.isFolder) Icon(Icons.Filled.Folder, null, tint = MaterialTheme.colorScheme.primary)
-                    else if (file.isImage || file.isVideo) AsyncImage(model = file.thumbnailUrl ?: file.downloadUrl, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                    else Icon(Icons.Outlined.InsertDriveFile, null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
+    val backgroundColor by animateColorAsState(if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant, label = "ColorAnim")
+
+    Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = backgroundColor), modifier = modifier.fillMaxWidth().height(cardHeight).clip(RoundedCornerShape(12.dp)).combinedClickable(onClick = onClick, onLongClick = onLongClick)) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            if (columns == 1) {
+                Row(modifier = Modifier.fillMaxSize().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(modifier = Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.secondaryContainer), contentAlignment = Alignment.Center) {
+                        if (file.isFolder) Icon(Icons.Filled.Folder, null, tint = MaterialTheme.colorScheme.primary)
+                        else if (file.isImage || file.isVideo) AsyncImage(model = file.thumbnailUrl ?: file.downloadUrl, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                        else Icon(Icons.Outlined.InsertDriveFile, null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
+                    }
+                    Spacer(Modifier.width(16.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(file.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(if (file.isFolder) "Folder" else formatSize(file.size), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    // Replaced AnimatedVisibility with animateContentSize wrapper
+                    Box(modifier = Modifier.animateContentSize()) {
+                        if (isSelectionMode) {
+                            RadioButton(selected = isSelected, onClick = null, modifier = Modifier.padding(start = 8.dp))
+                        }
+                    }
                 }
-                Spacer(Modifier.width(16.dp))
-                Column {
-                    Text(file.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(if (file.isFolder) "Folder" else formatSize(file.size), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                Column(modifier = Modifier.fillMaxSize().padding(4.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.secondaryContainer), contentAlignment = Alignment.Center) {
+                        if (file.isFolder) Icon(Icons.Filled.Folder, null, tint = MaterialTheme.colorScheme.primary)
+                        else if (file.isImage || file.isVideo) AsyncImage(model = file.thumbnailUrl ?: file.downloadUrl, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                        else Icon(Icons.Outlined.InsertDriveFile, null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(file.name, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurface)
                 }
-            }
-        } else {
-            Column(modifier = Modifier.fillMaxSize().padding(4.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                Box(modifier = Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.secondaryContainer), contentAlignment = Alignment.Center) {
-                    if (file.isFolder) Icon(Icons.Filled.Folder, null, tint = MaterialTheme.colorScheme.primary)
-                    else if (file.isImage || file.isVideo) AsyncImage(model = file.thumbnailUrl ?: file.downloadUrl, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                    else Icon(Icons.Outlined.InsertDriveFile, null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
+
+                // Replaced AnimatedVisibility with animateContentSize wrapper
+                Box(modifier = Modifier.align(Alignment.TopEnd).padding(4.dp).animateContentSize()) {
+                    if (isSelectionMode) {
+                        Icon(imageVector = if (isSelected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked, contentDescription = "Select", tint = if (isSelected) MaterialTheme.colorScheme.primary else Color.LightGray, modifier = Modifier.size(20.dp).background(Color.White.copy(alpha = 0.6f), RoundedCornerShape(50)))
+                    }
                 }
-                Spacer(Modifier.height(4.dp))
-                Text(file.name, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurface)
             }
         }
     }

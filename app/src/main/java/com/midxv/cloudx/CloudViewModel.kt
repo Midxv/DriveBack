@@ -1,28 +1,28 @@
 package com.midxv.cloudx
 
+import android.app.DownloadManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import aws.sdk.kotlin.runtime.auth.credentials.StaticCredentialsProvider
 import aws.sdk.kotlin.services.s3.S3Client
-import aws.sdk.kotlin.services.s3.model.GetObjectRequest
-import aws.sdk.kotlin.services.s3.model.ListObjectsV2Request
-import aws.sdk.kotlin.services.s3.model.PutObjectRequest
+import aws.sdk.kotlin.services.s3.model.*
 import aws.sdk.kotlin.services.s3.presigners.presignGetObject
 import aws.smithy.kotlin.runtime.auth.awscredentials.Credentials
 import aws.smithy.kotlin.runtime.content.ByteStream
 import aws.smithy.kotlin.runtime.content.fromFile
 import aws.smithy.kotlin.runtime.net.url.Url
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.DecimalFormat
 import kotlin.time.Duration.Companion.hours
@@ -31,6 +31,10 @@ class CloudViewModel : ViewModel() {
 
     private var s3Client: S3Client? = null
     private var activeBucketName: String = ""
+
+    // Independent scope so uploads survive even if ViewModel is cleared (app sent to background)
+    private val uploadScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var cacheCleanupJob: Job? = null
 
     private val _files = MutableStateFlow<List<CloudFile>>(emptyList())
     val files: StateFlow<List<CloudFile>> = _files.asStateFlow()
@@ -75,7 +79,6 @@ class CloudViewModel : ViewModel() {
                 testClient.use { client -> client.listObjectsV2(ListObjectsV2Request { bucket = bucketName; maxKeys = 1 }) }
                 true
             } catch (e: Exception) {
-                Log.e("AuthVerification", "Failed to connect", e)
                 false
             }
         }
@@ -93,14 +96,10 @@ class CloudViewModel : ViewModel() {
 
     fun fetchFiles() {
         val client = s3Client ?: return
-        viewModelScope.launch(Dispatchers.IO) { // Shifted to IO to protect Main Thread
+        viewModelScope.launch(Dispatchers.IO) {
             _isLoading.value = true
             try {
-                val request = ListObjectsV2Request {
-                    bucket = activeBucketName
-                    prefix = _currentPath.value
-                    delimiter = "/"
-                }
+                val request = ListObjectsV2Request { bucket = activeBucketName; prefix = _currentPath.value; delimiter = "/" }
                 val response = client.listObjectsV2(request)
                 val cloudFiles = mutableListOf<CloudFile>()
 
@@ -114,8 +113,6 @@ class CloudViewModel : ViewModel() {
                     val fileName = key.substringAfterLast("/")
 
                     if (!key.endsWith("/") && !fileName.startsWith(".thumb_")) {
-
-                        // SECURE PRESIGNED URLs: This unlocks private buckets for ExoPlayer & Coil
                         val fileReq = GetObjectRequest { bucket = activeBucketName; this.key = key }
                         val fileUrl = client.presignGetObject(fileReq, 12.hours).url.toString()
 
@@ -124,15 +121,7 @@ class CloudViewModel : ViewModel() {
                         val thumbReq = GetObjectRequest { bucket = activeBucketName; this.key = thumbKey }
                         val thumbUrl = client.presignGetObject(thumbReq, 12.hours).url.toString()
 
-                        cloudFiles.add(CloudFile(
-                            key = key,
-                            name = fileName,
-                            size = obj.size ?: 0L,
-                            lastModified = obj.lastModified?.epochSeconds ?: 0L,
-                            isFolder = false,
-                            downloadUrl = fileUrl,
-                            thumbnailUrl = thumbUrl
-                        ))
+                        cloudFiles.add(CloudFile(key = key, name = fileName, size = obj.size ?: 0L, lastModified = obj.lastModified?.epochSeconds ?: 0L, isFolder = false, downloadUrl = fileUrl, thumbnailUrl = thumbUrl))
                     }
                 }
                 _files.value = cloudFiles
@@ -155,8 +144,15 @@ class CloudViewModel : ViewModel() {
         }
     }
 
-    fun openFile(file: CloudFile) { _viewingFile.value = file }
-    fun closeFile() { _viewingFile.value = null }
+    fun openFile(file: CloudFile) {
+        cacheCleanupJob?.cancel() // Cancel cleanup while user is actively viewing
+        _viewingFile.value = file
+    }
+
+    fun closeFile(context: Context) {
+        _viewingFile.value = null
+        scheduleSmartCacheCleanup(context) // Triggers 5-minute smart cleanup
+    }
 
     fun formatSize(size: Long): String {
         if (size <= 0) return "0 B"
@@ -170,21 +166,12 @@ class CloudViewModel : ViewModel() {
 
     fun createFolder(folderName: String) {
         val client = s3Client ?: return
-        viewModelScope.launch(Dispatchers.IO) { // Shifted strictly to IO Thread
-            _isLoading.value = true
+        viewModelScope.launch(Dispatchers.IO) {
             _transferState.value = "Creating Folder..."
             try {
-                client.putObject(PutObjectRequest {
-                    bucket = activeBucketName
-                    key = "${_currentPath.value}$folderName/"
-                    body = ByteStream.fromString("")
-                })
+                client.putObject(PutObjectRequest { bucket = activeBucketName; key = "${_currentPath.value}$folderName/"; body = ByteStream.fromString("") })
                 fetchFiles()
-            } catch (e: Exception) {
-                Log.e("CloudViewModel", "Failed to create folder. Do you have Write Permissions?", e)
-            } finally {
-                _transferState.value = "Idle"
-            }
+            } catch (e: Exception) { } finally { _transferState.value = "Idle" }
         }
     }
 
@@ -192,56 +179,106 @@ class CloudViewModel : ViewModel() {
         if (uris.isEmpty()) return
         val client = s3Client ?: return
 
-        viewModelScope.launch(Dispatchers.IO) { // Shifted strictly to IO Thread
+        val serviceIntent = Intent(context, UploadForegroundService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            context.startForegroundService(serviceIntent)
+        } else {
+            context.startService(serviceIntent)
+        }
+
+        // Run in uploadScope to survive backgrounding
+        uploadScope.launch {
             _isLoading.value = true
             _transferState.value = "Uploading ${uris.size} file(s)..."
 
-            uris.map { uri ->
-                launch {
-                    try {
-                        val fileName = getFileName(context, uri) ?: "upload_${System.currentTimeMillis()}"
-                        val isVideo = fileName.endsWith(".mp4", true) || fileName.endsWith(".mkv", true) || fileName.endsWith(".webm", true)
-                        val isImage = fileName.endsWith(".jpg", true) || fileName.endsWith(".png", true) || fileName.endsWith(".jpeg", true) || fileName.endsWith(".webp", true) || fileName.endsWith(".heic", true)
+            try {
+                uris.map { uri ->
+                    launch {
+                        try {
+                            val fileName = getFileName(context, uri) ?: "upload_${System.currentTimeMillis()}"
+                            val isVideo = fileName.endsWith(".mp4", true) || fileName.endsWith(".mkv", true) || fileName.endsWith(".webm", true)
+                            val isImage = fileName.endsWith(".jpg", true) || fileName.endsWith(".png", true) || fileName.endsWith(".jpeg", true) || fileName.endsWith(".webp", true) || fileName.endsWith(".heic", true)
 
-                        val fullKey = "${_currentPath.value}$fileName"
-                        val tempFile = File(context.cacheDir, fileName)
+                            val fullKey = "${_currentPath.value}$fileName"
+                            val tempFile = File(context.cacheDir, fileName)
 
-                        context.contentResolver.openInputStream(uri)?.use { input ->
-                            tempFile.outputStream().use { output -> input.copyTo(output) }
-                        }
-
-                        if (isImage || isVideo) {
-                            val thumbFile = generateThumbnail(context, tempFile, isVideo)
-                            if (thumbFile != null) {
-                                val thumbKey = "${_currentPath.value}.thumb_$fileName.jpg"
-                                client.putObject(PutObjectRequest {
-                                    bucket = activeBucketName
-                                    key = thumbKey
-                                    body = ByteStream.fromFile(thumbFile)
-                                })
-                                thumbFile.delete()
+                            context.contentResolver.openInputStream(uri)?.use { input ->
+                                tempFile.outputStream().use { output -> input.copyTo(output) }
                             }
+
+                            if (isImage || isVideo) {
+                                val thumbFile = generateSecureThumbnail(context, tempFile, isVideo)
+                                if (thumbFile != null) {
+                                    client.putObject(PutObjectRequest { bucket = activeBucketName; key = "${_currentPath.value}.thumb_$fileName.jpg"; body = ByteStream.fromFile(thumbFile) })
+                                    thumbFile.delete()
+                                }
+                            }
+
+                            client.putObject(PutObjectRequest { bucket = activeBucketName; key = fullKey; body = ByteStream.fromFile(tempFile) })
+
+                            // Smart Cache: Delete temp files instantly after successful upload
+                            tempFile.delete()
+                        } catch (e: Exception) {
+                            Log.e("CloudViewModel", "Failed to upload file", e)
                         }
-
-                        client.putObject(PutObjectRequest {
-                            bucket = activeBucketName
-                            key = fullKey
-                            body = ByteStream.fromFile(tempFile)
-                        })
-
-                        tempFile.delete()
-                    } catch (e: Exception) {
-                        Log.e("CloudViewModel", "Failed to upload file. Do you have Write Permissions?", e)
                     }
-                }
-            }.forEach { it.join() }
-
-            _transferState.value = "Idle"
-            fetchFiles()
+                }.forEach { it.join() }
+            } finally {
+                context.stopService(serviceIntent)
+                _transferState.value = "Idle"
+                fetchFiles()
+            }
         }
     }
 
-    private suspend fun generateThumbnail(context: Context, sourceFile: File, isVideo: Boolean): File? = withContext(Dispatchers.IO) {
+    fun deleteFiles(keys: List<String>) {
+        val client = s3Client ?: return
+        if (keys.isEmpty()) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            _isLoading.value = true
+            _transferState.value = "Deleting ${keys.size} item(s)..."
+            try {
+                keys.chunked(1000).forEach { chunk ->
+                    val objectsToDelete = chunk.map { ObjectIdentifier { key = it } }
+                    client.deleteObjects(DeleteObjectsRequest { bucket = activeBucketName; delete = Delete { objects = objectsToDelete } })
+                }
+                fetchFiles()
+            } catch (e: Exception) { } finally { _transferState.value = "Idle" }
+        }
+    }
+
+    fun downloadSelectedFiles(context: Context, files: List<CloudFile>) {
+        val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        for (file in files) {
+            if (file.isFolder || file.downloadUrl.isBlank()) continue
+            try {
+                val request = DownloadManager.Request(Uri.parse(file.downloadUrl))
+                    .setTitle(file.name).setDescription("Downloading file from CloudX")
+                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, file.name)
+                downloadManager.enqueue(request)
+            } catch (e: Exception) { }
+        }
+    }
+
+    // SMART CACHE LOGIC: 5 Minutes Delay then wipe non-secure cache
+    private fun scheduleSmartCacheCleanup(context: Context) {
+        cacheCleanupJob?.cancel()
+        cacheCleanupJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(5 * 60 * 1000) // 5 minutes inactivity
+            try {
+                // Deletes streaming cache and temp files, but leaves the "secure_thumbs" directory completely safe
+                context.cacheDir.deleteRecursively()
+                Log.d("CloudViewModel", "Smart Cache: Cleaned general cache after 5 mins of inactivity.")
+            } catch (e: Exception) { }
+        }
+    }
+
+    fun clearCache(context: Context) { viewModelScope.launch(Dispatchers.IO) { context.cacheDir.deleteRecursively() } }
+
+    // SECURE THUMBNAILS: Stored in app data, inaccessible to users/other apps
+    private suspend fun generateSecureThumbnail(context: Context, sourceFile: File, isVideo: Boolean): File? = withContext(Dispatchers.IO) {
         try {
             val bitmap: Bitmap? = if (isVideo) {
                 val retriever = MediaMetadataRetriever()
@@ -259,18 +296,15 @@ class CloudViewModel : ViewModel() {
             val ratio = if (maxSide > 0) 300.0f / maxSide else 1f
             val scaledWidth = Math.max(1, Math.round(ratio * bitmap.width))
             val scaledHeight = Math.max(1, Math.round(ratio * bitmap.height))
-
             val scaledBitmap = Bitmap.createScaledBitmap(bitmap, scaledWidth, scaledHeight, true)
 
-            val thumbFile = File(context.cacheDir, "temp_thumb_${System.currentTimeMillis()}.jpg")
+            // Store strictly inside the app's internal, hidden data folder
+            val secureDir = context.getDir("secure_thumbs", Context.MODE_PRIVATE)
+            val thumbFile = File(secureDir, "temp_thumb_${System.currentTimeMillis()}.jpg")
             thumbFile.outputStream().use { scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 70, it) }
             thumbFile
-        } catch (e: Exception) {
-            null
-        }
+        } catch (e: Exception) { null }
     }
-
-    fun clearCache(context: Context) { viewModelScope.launch(Dispatchers.IO) { context.cacheDir.deleteRecursively() } }
 
     private fun getFileName(context: Context, uri: Uri): String? {
         var result: String? = null
