@@ -12,7 +12,8 @@ data class CloudFile(
     val isVideo: Boolean
         get() = name.endsWith(".mp4", ignoreCase = true) ||
                 name.endsWith(".mkv", ignoreCase = true) ||
-                name.endsWith(".webm", ignoreCase = true)
+                name.endsWith(".webm", ignoreCase = true)||
+                name.endsWith(".mov", true)
 
     val isImage: Boolean
         get() = name.endsWith(".jpg", ignoreCase = true) ||

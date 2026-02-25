@@ -20,25 +20,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
-import androidx.compose.material3.pulltorefresh.PullToRefreshContainer
-import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox // NEW M3 1.3.0+ API
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.media3.common.MediaItem
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 
@@ -57,7 +50,10 @@ fun Home(
     val sortOrder by viewModel.sortOrder.collectAsState()
     val currentPath by viewModel.currentPath.collectAsState()
     val viewingFile by viewModel.viewingFile.collectAsState()
+
+    // PHASE 3: Detailed Upload Tracking States
     val transferState by viewModel.transferState.collectAsState()
+    val uploadStats by viewModel.uploadStats.collectAsState()
 
     var gridColumns by remember { mutableIntStateOf(settingsManager.getGridColumns()) }
     var showFabMenu by remember { mutableStateOf(false) }
@@ -67,7 +63,16 @@ fun Home(
 
     val isSelectionMode = selectedKeys.isNotEmpty()
     val scope = rememberCoroutineScope()
-    val pullRefreshState = rememberPullToRefreshState()
+
+    // NEW: Pull to refresh local state for the updated API
+    var isRefreshing by remember { mutableStateOf(false) }
+
+    // Stop the refreshing animation once ViewModel finishes loading
+    LaunchedEffect(isLoading) {
+        if (!isLoading) {
+            isRefreshing = false
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     LaunchedEffect(Unit) {
@@ -86,11 +91,14 @@ fun Home(
         else if (currentPath.isNotEmpty()) viewModel.navigateUp()
     }
 
-    if (pullRefreshState.isRefreshing) {
-        LaunchedEffect(true) { viewModel.fetchFiles(); pullRefreshState.endRefresh() }
+    // Connect to your Phase 4 CustomMediaViewer from loader.kt
+    viewingFile?.let { file ->
+        CustomMediaViewer(
+            files = displayedFiles,
+            initialFile = file,
+            onClose = { viewModel.closeFile(context) }
+        )
     }
-
-    viewingFile?.let { file -> MediaViewerDialog(file = file, onClose = { viewModel.closeFile(context) }) }
 
     if (showFolderDialog) {
         AlertDialog(
@@ -119,7 +127,7 @@ fun Home(
                 } else {
                     Surface(shadowElevation = 2.dp, color = MaterialTheme.colorScheme.surface) {
                         Column {
-                            // PHASE 1: Replaced statusBarsPadding with safeDrawingPadding to completely avoid notches
+                            // PHASE 1: Notch Support via safeDrawingPadding
                             Row(modifier = Modifier.fillMaxWidth().safeDrawingPadding().padding(horizontal = 4.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 if (currentPath.isNotEmpty()) IconButton(onClick = { viewModel.navigateUp() }) { Icon(Icons.Filled.ArrowBack, "Back") }
                                 else IconButton(onClick = { scope.launch { drawerState.open() } }) { Icon(Icons.Filled.Menu, "Menu") }
@@ -130,7 +138,11 @@ fun Home(
                                     colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Color.Transparent, focusedBorderColor = Color.Transparent, unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant, focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant)
                                 )
                                 IconButton(onClick = { viewModel.toggleSortOrder() }) { Icon(Icons.Filled.Sort, "Sort", tint = MaterialTheme.colorScheme.primary) }
-                                IconButton(onClick = { gridColumns = when(gridColumns) { 1 -> 4; 4 -> 6; else -> 1 }; settingsManager.setGridColumns(gridColumns) }) { Icon(if (gridColumns == 1) Icons.Filled.GridView else Icons.Filled.ViewList, "View", tint = MaterialTheme.colorScheme.tertiary) }
+
+                                // PHASE 3: Cycling 1 -> 4 -> 5 -> 1 Grid Layouts
+                                IconButton(onClick = { gridColumns = when(gridColumns) { 1 -> 4; 4 -> 5; else -> 1 }; settingsManager.setGridColumns(gridColumns) }) {
+                                    Icon(if (gridColumns == 1) Icons.Filled.GridView else Icons.Filled.ViewList, "View", tint = MaterialTheme.colorScheme.tertiary)
+                                }
                             }
                             if (currentPath.isNotEmpty()) Text(text = "Root / ${currentPath.dropLast(1).replace("/", " / ")}", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.primary)
                         }
@@ -151,17 +163,40 @@ fun Home(
             }
         }
     ) { innerPadding ->
-        Box(modifier = Modifier.fillMaxSize().padding(innerPadding).nestedScroll(pullRefreshState.nestedScrollConnection)) {
+
+        // NEW M3 1.3.0 PullToRefreshBox - Replaces PullToRefreshContainer and nestedScrollConnection!
+        PullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = {
+                isRefreshing = true
+                viewModel.fetchFiles()
+            },
+            modifier = Modifier.fillMaxSize().padding(innerPadding)
+        ) {
             Column(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp)) {
 
+                // Beautiful Detailed Upload Tracker
                 Column(modifier = Modifier.fillMaxWidth().animateContentSize()) {
                     if (transferState != "Idle") {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
-                        Text(transferState, style = MaterialTheme.typography.labelSmall, modifier = Modifier.align(Alignment.CenterHorizontally))
+                        Card(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp)) {
+                                Text(transferState, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                                Spacer(Modifier.height(4.dp))
+                                if (uploadStats.isNotEmpty()) {
+                                    Text(uploadStats, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f))
+                                    Spacer(Modifier.height(8.dp))
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(50)))
+                                }
+                            }
+                        }
                     }
                 }
 
-                val contentState = if (isLoading && displayedFiles.isEmpty()) "Loading" else if (displayedFiles.isEmpty()) "Empty" else "List"
+                val contentState = if (isLoading && displayedFiles.isEmpty() && !isRefreshing) "Loading" else if (displayedFiles.isEmpty()) "Empty" else "List"
                 Crossfade(targetState = contentState, label = "MainContent") { state ->
                     when (state) {
                         "Loading" -> Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
@@ -186,42 +221,6 @@ fun Home(
                     }
                 }
             }
-            PullToRefreshContainer(state = pullRefreshState, modifier = Modifier.align(Alignment.TopCenter))
-        }
-    }
-}
-
-@Composable
-fun MediaViewerDialog(file: CloudFile, onClose: () -> Unit) {
-    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = true)) {
-        Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-            if (file.isVideo) {
-                val context = LocalContext.current
-                val exoPlayer = remember { ExoPlayer.Builder(context).build().apply { setMediaItem(MediaItem.fromUri(file.downloadUrl)); prepare(); playWhenReady = true } }
-                DisposableEffect(Unit) { onDispose { exoPlayer.stop(); exoPlayer.release() } }
-                AndroidView(factory = { ctx -> PlayerView(ctx).apply { player = exoPlayer } }, modifier = Modifier.fillMaxSize())
-            } else if (file.isImage) {
-                AsyncImage(model = file.downloadUrl, contentDescription = file.name, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
-            } else {
-                Column(modifier = Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Outlined.InsertDriveFile, null, modifier = Modifier.size(80.dp), tint = Color.White)
-                    Spacer(Modifier.height(16.dp))
-                    Text("Preview not available", color = Color.White)
-                    Text(file.name, color = Color.Gray)
-                }
-            }
-
-            // PHASE 1: Added safeDrawingPadding to ensure the close button isn't hidden under the notch
-            IconButton(
-                onClick = onClose,
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .safeDrawingPadding()
-                    .padding(16.dp)
-                    .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(50))
-            ) {
-                Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White)
-            }
         }
     }
 }
@@ -229,7 +228,7 @@ fun MediaViewerDialog(file: CloudFile, onClose: () -> Unit) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FileCard(file: CloudFile, columns: Int, isSelected: Boolean, isSelectionMode: Boolean, formatSize: (Long) -> String, onClick: () -> Unit, onLongClick: () -> Unit, modifier: Modifier = Modifier) {
-    val cardHeight = when(columns) { 1 -> 64.dp; 4 -> 90.dp; else -> 70.dp }
+    val cardHeight = when(columns) { 1 -> 64.dp; 4 -> 90.dp; 5 -> 76.dp; else -> 70.dp }
     val backgroundColor by animateColorAsState(if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant, label = "ColorAnim")
 
     Card(shape = RoundedCornerShape(12.dp), colors = CardDefaults.cardColors(containerColor = backgroundColor), modifier = modifier.fillMaxWidth().height(cardHeight).clip(RoundedCornerShape(12.dp)).combinedClickable(onClick = onClick, onLongClick = onLongClick)) {
